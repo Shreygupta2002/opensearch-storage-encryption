@@ -12,9 +12,9 @@ import static org.mockito.Mockito.when;
 
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashSet;
+import java.util.HashMap;
 import java.util.List;
-import java.util.Set;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -41,7 +41,7 @@ import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.index.shard.ShardId;
-import org.opensearch.index.store.key.KeyFailedShardRetrier.ShardCopy;
+import org.opensearch.index.store.key.KeyFailedShardRetrier.ShardRole;
 import org.opensearch.test.OpenSearchTestCase;
 
 public class KeyFailedShardRetrierTests extends OpenSearchTestCase {
@@ -98,11 +98,11 @@ public class KeyFailedShardRetrierTests extends OpenSearchTestCase {
         ShardRouting otherKeyStuck = unassigned(other, 0, true, UnassignedInfo.Reason.ALLOCATION_FAILED, REMOTE_KEY_FAILURE, 5);
         ClusterState state = state(localNode.getId(), List.of(encrypted, other), List.of(keyStuck, diskStuck, otherKeyStuck));
 
-        Set<ShardCopy> reset = new HashSet<>();
+        Map<ShardRole, Integer> reset = new HashMap<>();
         ClusterState newState = KeyFailedShardRetrier
-            .resetFailedAllocations(state, Set.of(ShardCopy.of(keyStuck), ShardCopy.of(diskStuck)), reset);
+            .resetFailedAllocations(state, Map.of(ShardRole.of(keyStuck), 1, ShardRole.of(diskStuck), 1), reset);
 
-        assertEquals(Set.of(ShardCopy.of(keyStuck)), reset);
+        assertEquals(Map.of(ShardRole.of(keyStuck), 1), reset);
         UnassignedInfo info = shard(newState, keyStuck).unassignedInfo();
         assertEquals(0, info.getNumFailedAllocations());
         assertEquals(UnassignedInfo.Reason.MANUAL_ALLOCATION, info.getReason());
@@ -117,8 +117,8 @@ public class KeyFailedShardRetrierTests extends OpenSearchTestCase {
         ShardRouting diskStuck = unassigned(encrypted, 0, true, UnassignedInfo.Reason.ALLOCATION_FAILED, DISK_FAILURE, 5);
         ClusterState state = state(localNode.getId(), List.of(encrypted), List.of(diskStuck));
 
-        Set<ShardCopy> reset = new HashSet<>();
-        assertSame(state, KeyFailedShardRetrier.resetFailedAllocations(state, Set.of(ShardCopy.of(diskStuck)), reset));
+        Map<ShardRole, Integer> reset = new HashMap<>();
+        assertSame(state, KeyFailedShardRetrier.resetFailedAllocations(state, Map.of(ShardRole.of(diskStuck), 1), reset));
         assertTrue(reset.isEmpty());
     }
 
@@ -216,7 +216,7 @@ public class KeyFailedShardRetrierTests extends OpenSearchTestCase {
         f.stuck(0, 1);
         f.checkAndApply();
         f.assertResets(6);
-        assertEquals(List.of(ShardCopy.of(stuckCopy(1))), f.lastReset());
+        assertEquals(List.of(ShardRole.of(stuckCopy(1))), f.lastReset());
         assertEquals(5, shard(f.state.get(), stuckCopy(0)).unassignedInfo().getNumFailedAllocations());
     }
 
@@ -231,6 +231,45 @@ public class KeyFailedShardRetrierTests extends OpenSearchTestCase {
         f.assertResets(1);
         f.stuck(0);
         f.checkAndApply(); // and the first wait is still 1 s
+        f.assertResets(1);
+    }
+
+    public void testAReplicaNewlyStuckIsRetriedDespiteAnotherReplicasBackoff() {
+        Fixture f = new Fixture();
+        f.stuck(0);
+        f.checkAndApply();
+        for (int multiplier : new int[] { 1, 2, 5, 10 }) {
+            f.stuck(0);
+            f.now.addAndGet(multiplier * 1_000L);
+            f.checkAndApply();
+        }
+        f.assertResets(5);
+
+        // That replica now waits 30 s. A second replica of the same shard runs out of retries: it is reset
+        // right away, and the first one isn't.
+        f.stuck(0, 0);
+        f.checkAndApply();
+        f.assertResets(6);
+        assertEquals(List.of(ShardRole.of(stuckCopy(0))), f.lastReset());
+        assertEquals(1, KeyFailedShardRetrier.stuckShards(f.state.get()).size());
+
+        // Both stuck again: only the second one's 1 s backoff passes first.
+        f.stuck(0, 0);
+        f.now.addAndGet(1_000);
+        f.checkAndApply();
+        f.assertResets(7);
+        assertEquals(List.of(ShardRole.of(stuckCopy(0))), f.lastReset());
+    }
+
+    public void testASubmissionThatThrowsDoesNotStopLaterChecks() {
+        Fixture f = new Fixture();
+        f.stuck(0);
+        f.submitThrows.set(true);
+        expectThrows(IllegalStateException.class, f.retrier::check);
+        assertTrue(f.pending.isEmpty());
+
+        f.submitThrows.set(false);
+        f.checkAndApply();
         f.assertResets(1);
     }
 
@@ -310,8 +349,9 @@ public class KeyFailedShardRetrierTests extends OpenSearchTestCase {
         final AtomicLong now = new AtomicLong(1_000_000);
         final AtomicBoolean initialStateSet = new AtomicBoolean(true);
         final AtomicBoolean rerouteFails = new AtomicBoolean(false);
+        final AtomicBoolean submitThrows = new AtomicBoolean(false);
         final List<ClusterStateUpdateTask> pending = new ArrayList<>();
-        final List<List<ShardCopy>> resets = new ArrayList<>();
+        final List<List<ShardRole>> resets = new ArrayList<>();
         final List<String> reroutes = new ArrayList<>();
         final KeyFailedShardRetrier retrier;
 
@@ -323,6 +363,9 @@ public class KeyFailedShardRetrierTests extends OpenSearchTestCase {
             when(applier.isInitialClusterStateSet()).thenAnswer(invocation -> initialStateSet.get());
             when(clusterService.state()).thenAnswer(invocation -> state.get());
             doAnswer(invocation -> {
+                if (submitThrows.get()) {
+                    throw new IllegalStateException("cluster manager service not started");
+                }
                 pending.add(invocation.getArgument(1));
                 return null;
             }).when(clusterService).submitStateUpdateTask(anyString(), any(ClusterStateUpdateTask.class));
@@ -376,12 +419,14 @@ public class KeyFailedShardRetrierTests extends OpenSearchTestCase {
                 } catch (Exception e) {
                     throw new AssertionError(e);
                 }
-                List<ShardCopy> reset = new ArrayList<>();
-                for (ShardRouting shard : KeyFailedShardRetrier.stuckShards(before)) {
-                    if (!KeyFailedShardRetrier.stuckShards(after).contains(shard)) {
-                        reset.add(ShardCopy.of(shard));
+                List<ShardRole> reset = new ArrayList<>();
+                Map<ShardRole, Integer> stuckBefore = KeyFailedShardRetrier.countByRole(KeyFailedShardRetrier.stuckShards(before));
+                Map<ShardRole, Integer> stuckAfter = KeyFailedShardRetrier.countByRole(KeyFailedShardRetrier.stuckShards(after));
+                stuckBefore.forEach((role, n) -> {
+                    for (int i = stuckAfter.getOrDefault(role, 0); i < n; i++) {
+                        reset.add(role);
                     }
-                }
+                });
                 if (!reset.isEmpty()) {
                     resets.add(reset);
                 }
@@ -410,7 +455,7 @@ public class KeyFailedShardRetrierTests extends OpenSearchTestCase {
             assertEquals(0, shard(state.get(), stuckCopy(shard)).unassignedInfo().getNumFailedAllocations());
         }
 
-        List<ShardCopy> lastReset() {
+        List<ShardRole> lastReset() {
             return resets.get(resets.size() - 1);
         }
     }
